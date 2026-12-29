@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import queue
 import signal
+import struct
 import subprocess
 import sys
 import tempfile
@@ -16,10 +17,15 @@ import libtorrent as lt
 
 class Tracker(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
-        self.server.announces.put(parse_qs(urlsplit(self.path).query))
+        query = parse_qs(urlsplit(self.path).query)
+        self.server.announces.put(query)
+        port = self.server.seed_port
+        peers = b""
+        if port and query.get("test") == ["a&b"] and query.get("key2") == ["ok"]:
+            peers = bytes([127, 0, 0, 1]) + struct.pack(">H", port)
         self.send_response(200)
         self.end_headers()
-        self.wfile.write(b"d8:intervali300e5:peers0:e")
+        self.wfile.write(f"d8:intervali300e5:peers{len(peers)}:".encode() + peers + b"e")
 
     def log_message(self, *args):
         pass
@@ -34,7 +40,7 @@ def check(binary, root, tracker, lan):
         (src / "link").symlink_to(root / "outside")
         (root / "outside").write_text("excluded")
     args = ["--lan", "--bind", "127.0.0.1"] if lan else []
-    url = f"http://127.0.0.1:{tracker.server_port}/announce?test=a%26b"
+    url = f"http://127.0.0.1:{tracker.server_port}/announce?test=a%26b&key2=ok"
     with subprocess.Popen(
         [binary, *args, src], stdout=subprocess.PIPE, text=True,
         env=dict(os.environ, EZT_TRACKER=url),
@@ -47,7 +53,12 @@ def check(binary, root, tracker, lan):
                 assert params.trackers == [url], params.trackers
                 announce = tracker.announces.get(timeout=20)
                 assert announce["left"] == ["0"], announce["left"]
-                assert int(announce["port"][0]) > 0
+                tracker.seed_port = int(announce["port"][0])
+                assert tracker.seed_port > 0
+                dest = root / "tracker-copy"
+                subprocess.run([binary, magnet, "-o", dest], check=True, timeout=30)
+                for name in ["first", "nested/café", "zero"]:
+                    assert (dest / src.name / name).read_bytes() == (src / name).read_bytes()
                 return
             assert not params.trackers and len(params.peers) == 1
             assert params.peers[0][0] == "127.0.0.1"
@@ -79,6 +90,7 @@ def check(binary, root, tracker, lan):
 
 with http.server.HTTPServer(("127.0.0.1", 0), Tracker) as server:
     server.announces = queue.Queue()
+    server.seed_port = None
     threading.Thread(target=server.serve_forever, daemon=True).start()
     for mode in (True, False):
         with tempfile.TemporaryDirectory() as tmp:

@@ -1,3 +1,4 @@
+mod download;
 mod source;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -13,12 +14,20 @@ use std::{env, io::Write, net::Ipv4Addr, path::PathBuf, time::Duration};
 use tempfile::NamedTempFile;
 use url::Url;
 
-/// Seed a directory until Ctrl-C. Includes hidden files. Public DHT unless
-/// EZT_TRACKER is set or --lan is used. Anyone who can join can read the data.
+/// Seed a directory until Ctrl-C, or download a quoted magnet and exit.
+/// Includes hidden files. Public DHT unless a tracker or LAN mode is used.
 #[derive(Parser)]
 #[command(version)]
 struct Args {
-    directory: PathBuf,
+    /// Directory to send, quoted magnet to receive, or - to read a magnet from stdin.
+    #[arg(value_name = "DIRECTORY_OR_MAGNET")]
+    input: PathBuf,
+    /// Require a magnet (also detected automatically).
+    #[arg(short, long)]
+    download: bool,
+    /// Parent directory for downloads (default: current directory).
+    #[arg(short, long, value_name = "DIR")]
+    output: Option<PathBuf>,
     /// Only accept this LAN's peers. Ignore EZT_TRACKER and disable DHT.
     #[arg(long)]
     lan: bool,
@@ -48,14 +57,15 @@ fn tracker() -> Result<Option<String>> {
     Ok(Some(url.into()))
 }
 
-fn lan_interface(bind: Option<Ipv4Addr>) -> Result<Ifv4Addr> {
+fn lan_interface(bind: Option<Ipv4Addr>, peer: Option<Ipv4Addr>) -> Result<Ifv4Addr> {
     let interfaces = if_addrs::get_if_addrs()?;
     let mut candidates = interfaces.into_iter().filter_map(|i| match i.addr {
         IfAddr::V4(v)
             if bind.is_none_or(|ip| ip == v.ip)
+                && peer.is_none_or(|p| (p & v.netmask) == (v.ip & v.netmask))
                 && (v.ip.is_private()
                     || v.ip.is_link_local()
-                    || (bind.is_some() && v.ip.is_loopback())) =>
+                    || ((bind.is_some() || peer.is_some()) && v.ip.is_loopback())) =>
         {
             Some(v)
         }
@@ -88,12 +98,19 @@ fn subnet(ip: Ipv4Addr, mask: Ipv4Addr) -> Result<(Ipv4Addr, Ipv4Addr)> {
 
 fn main() -> Result<()> {
     let args = Args::parse();
-    let lan = args.lan.then(|| lan_interface(args.bind)).transpose()?;
+    if args.download
+        || args.input.as_os_str() == "-"
+        || args.input.to_string_lossy().starts_with("magnet:")
+    {
+        return tokio::runtime::Runtime::new()?.block_on(download::run(args));
+    }
+    ensure!(args.output.is_none(), "--output is only for downloads");
+    let lan = args
+        .lan
+        .then(|| lan_interface(args.bind, None))
+        .transpose()?;
     let tracker = if args.lan { None } else { tracker()? };
-    let root = args
-        .directory
-        .canonicalize()
-        .context("cannot open directory")?;
+    let root = args.input.canonicalize().context("cannot open directory")?;
     let name = root
         .file_name()
         .and_then(|n| n.to_str())
@@ -104,27 +121,25 @@ fn main() -> Result<()> {
     tokio::runtime::Runtime::new()?.block_on(serve(source, name, torrent, tracker, lan, args.port))
 }
 
-async fn serve(
-    source: Source,
-    name: &str,
-    torrent: Vec<u8>,
-    tracker: Option<String>,
-    lan: Option<Ifv4Addr>,
+async fn start_session(
+    lan: Option<&Ifv4Addr>,
     port: u16,
-) -> Result<()> {
+    has_tracker: bool,
+    output: PathBuf,
+) -> Result<std::sync::Arc<Session>> {
     let mut opts = SessionOptions {
-        dht: (lan.is_none() && tracker.is_none()).then(|| DhtSessionConfig {
+        dht: (lan.is_none() && !has_tracker).then(|| DhtSessionConfig {
             persistence: None,
             ..Default::default()
         }),
-        disable_trackers: tracker.is_none(),
+        disable_trackers: !has_tracker,
         disable_local_service_discovery: true,
         ipv4_only: true,
         ..Default::default()
     };
     // rqbit reads its peer allowlist from a URL during session startup.
     let mut list = None;
-    let ip = if let Some(ref v) = lan {
+    let ip = if let Some(v) = lan {
         let (start, end) = subnet(v.ip, v.netmask)?;
         let mut f = NamedTempFile::new()?;
         writeln!(f, "lan:{start}-{end}")?;
@@ -134,12 +149,12 @@ async fn serve(
                 .into(),
         );
         list = Some(f);
-        eprintln!("LAN only • {start} – {end} • disable public discovery on the receiver too");
+        eprintln!("LAN only • {start} – {end}");
         v.ip
     } else {
         eprintln!(
             "{}",
-            if tracker.is_some() {
+            if has_tracker {
                 "Tracker • the magnet includes your tracker URL"
             } else {
                 "Public DHT • share only public data"
@@ -152,8 +167,20 @@ async fn serve(
         ipv4_only: true,
         ..Default::default()
     });
-    let session = Session::new_with_opts(PathBuf::new(), opts).await?;
+    let session = Session::new_with_opts(output, opts).await?;
     drop(list);
+    Ok(session)
+}
+
+async fn serve(
+    source: Source,
+    name: &str,
+    torrent: Vec<u8>,
+    tracker: Option<String>,
+    lan: Option<Ifv4Addr>,
+    port: u16,
+) -> Result<()> {
+    let session = start_session(lan.as_ref(), port, tracker.is_some(), PathBuf::new()).await?;
     let addr = session.listen_addr().context("missing peer listener")?;
     let bar = source::progress("Verifying", source.total);
     let handle = session
