@@ -66,6 +66,11 @@ and how much remains, and verifies the completed download before success.
 Unrelated files are left alone. If the files conflict or the resume data
 is missing, keep the old folder and pick a different parent with `-o`.
 
+On filesystems that support sparse files, unwritten regions can take
+little or no disk space. The receiver skips unchanged blocks, including
+zeros in those regions. The free-space check still budgets for a full
+copy because a magnet doesn't describe the source file's holes.
+
 ### Live transfer display
 
 Both terminals show elapsed time, connected peers, current speeds and

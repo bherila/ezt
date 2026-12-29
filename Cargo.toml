@@ -28,3 +28,4 @@ strip = true
 
 [target."cfg(windows)".dependencies]
 winapi-util = "0.1.11"
+windows-sys = { version = "0.61", features = ["Win32_System_IO", "Win32_System_Ioctl"] }

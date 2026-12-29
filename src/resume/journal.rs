@@ -69,7 +69,7 @@ impl Journal {
                 "partial files or resume record replaced"
             );
         } else {
-            file.set_len(size)?;
+            super::size_new_file(&file, size)?;
             file.pwrite_all(0, &header)?;
             file.sync_data()?;
         }
@@ -143,34 +143,44 @@ impl Journal {
         self.persist(dest, std::mem::take(&mut *pending))
     }
 
-    fn persist(&self, dest: &Destination, mut batch: Pending) -> Result<()> {
+    fn persist(&self, dest: &Destination, batch: Pending) -> Result<()> {
         let mut touched = BTreeSet::new();
-        for (&slot, block) in &mut batch {
+        let mut writes = Vec::with_capacity(batch.len());
+        for (slot, mut block) in batch {
             dest.check_running()?;
             let file = dest.file(block.id)?;
             block.before.resize(block.data.len(), 0);
             file.pread_exact(block.offset, &mut block.before)?;
             self.check(block.id, block.pos, &block.before)?;
+            // Keep sparse zeros unallocated and avoid rewriting matching
+            // blocks of a partially downloaded piece, including its journal.
+            if block.before == block.data {
+                continue;
+            }
             let mut intent = [0; RECORD as usize];
             intent[..20].copy_from_slice(&Sha1::digest(&block.data));
             intent[20..COMMITTED].copy_from_slice(&Sha1::digest(&block.before));
             self.file.pwrite_all(slot, &intent)?;
             touched.insert(block.id);
+            writes.push((slot, block));
+        }
+        if writes.is_empty() {
+            return Ok(());
         }
         // Order the batch durably. A lost commit byte only causes us to
         // accept either hash on retry. Never commit before the data sync.
         self.file.sync_data()?;
-        for (&slot, block) in &batch {
+        for (slot, block) in &writes {
             let file = dest.file(block.id)?;
             if let Err(error) = file.pwrite_all(block.offset, &block.data) {
-                self.record_short_write(slot, file, block)?;
+                self.record_short_write(*slot, file, block)?;
                 return Err(error);
             }
         }
         for id in touched {
             dest.file(id)?.sync_data()?;
         }
-        for &slot in batch.keys() {
+        for (slot, _) in writes {
             self.file.pwrite_all(slot + COMMITTED as u64, &[1])?;
         }
         Ok(())

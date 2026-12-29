@@ -21,7 +21,7 @@ use sha1::{Digest, Sha1};
 use std::{
     collections::HashSet,
     fs::{self, File},
-    io::IoSlice,
+    io::{self, IoSlice},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -101,6 +101,33 @@ fn open_file(root: &Dir, path: &Path, resume: bool) -> Result<File> {
                 .create_new(!resume),
         )?
         .into_std())
+}
+
+// Extending a new file leaves holes on sparse Unix filesystems. Windows
+// requires opting in before setting the length. Volumes without sparse
+// support can still store the download as ordinary files.
+fn size_new_file(file: &File, len: u64) -> io::Result<()> {
+    #[cfg(windows)]
+    if len > 0 {
+        use std::{os::windows::io::AsRawHandle, ptr};
+        use windows_sys::Win32::System::{IO::DeviceIoControl, Ioctl::FSCTL_SET_SPARSE};
+        let mut returned = 0;
+        // SAFETY: the file and byte count outlive the synchronous call.
+        // FSCTL_SET_SPARSE with no input sets the sparse attribute.
+        unsafe {
+            DeviceIoControl(
+                file.as_raw_handle(),
+                FSCTL_SET_SPARSE,
+                ptr::null(),
+                0,
+                ptr::null_mut(),
+                0,
+                &mut returned,
+                ptr::null_mut(),
+            );
+        }
+    }
+    file.set_len(len)
 }
 
 fn check_space(needed: u64, available: u64) -> Result<()> {
@@ -184,7 +211,7 @@ impl Destination {
                 needed =
                     needed.saturating_add(entry.details.len.saturating_sub(f.allocated_size()?));
             } else {
-                f.set_len(entry.details.len)?;
+                size_new_file(&f, entry.details.len)?;
             }
             files.push(Some(f));
         }

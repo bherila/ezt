@@ -116,3 +116,28 @@ fn cancelling_a_disk_scan_keeps_the_resume_record() -> Result<()> {
     retry.verify()?;
     retry.finish()
 }
+
+#[test]
+fn unchanged_blocks_leave_the_resume_record_alone() -> Result<()> {
+    let (root, info) = fixture()?;
+    let dest = root.path().join("test");
+    let files = Destination::open(dest, info, &[4; 20], false, CancellationToken::new())?;
+    let journal = &files.0.journal;
+    let snapshot = || -> Result<Vec<u8>> {
+        let mut bytes = vec![0; journal.file().metadata()?.len() as usize];
+        journal.file().pread_exact(0, &mut bytes)?;
+        Ok(bytes)
+    };
+    let empty = snapshot()?;
+    files.pwrite_all(0, 0, &[0; 4])?;
+    journal.flush(&files)?;
+    assert_eq!(snapshot()?, empty);
+    files.pwrite_all(0, 0, b"data")?;
+    journal.flush(&files)?;
+    let written = snapshot()?;
+    assert_ne!(written, empty);
+    files.pwrite_all(0, 0, b"data")?;
+    journal.flush(&files)?;
+    assert_eq!(snapshot()?, written);
+    Ok(())
+}
