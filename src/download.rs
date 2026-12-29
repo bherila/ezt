@@ -1,9 +1,13 @@
-use crate::{Args, lan_interface, setup, start_session, transfer::Transfer};
+use crate::{
+    Args,
+    network::{Mode, Network},
+    setup,
+    transfer::Transfer,
+};
 use anyhow::{Context, Result, bail, ensure};
 use librqbit::{AddTorrent, AddTorrentOptions, Magnet, Session};
 use std::{
     fs, io,
-    net::SocketAddrV4,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -19,45 +23,25 @@ pub async fn run(args: Args) -> Result<()> {
         args.input.to_str().context("expected a magnet link")?
     };
     ensure!(uri.starts_with("magnet:?"), "expected a quoted magnet link");
-    let mut magnet = Magnet::parse(uri)?;
+    let magnet = Magnet::parse(uri)?;
     let hash = magnet.as_id20().context("expected a v1 magnet")?;
     let url = Url::parse(uri)?;
-    let mut peers = url
-        .query_pairs()
-        .filter(|(k, _)| k == "x.pe")
-        .map(|(_, v)| v.parse::<SocketAddrV4>());
-    let peer = peers
-        .next()
-        .transpose()
-        .context("invalid IPv4 peer address")?;
-    ensure!(peers.next().is_none(), "expected only one direct peer");
-    // A pasted LAN link must never fall back to public discovery, even if
-    // a tracker parameter is appended. Check the address before metadata I/O.
-    let lan = if args.lan || peer.is_some() {
-        let addr = peer.context("--lan requires an x.pe address from an ezt --lan sender")?;
-        ensure!(addr.port() != 0, "missing peer port");
-        magnet.trackers.clear();
-        Some(lan_interface(args.bind, Some(*addr.ip()))?)
-    } else {
-        None
-    };
+    let timeout = Duration::from_secs(args.timeout.unwrap_or(300));
+    let network = tokio::time::timeout(timeout, Network::receiver(&args, &url))
+        .await
+        .context("Timed out resolving direct peers. Check DNS or use an IP address.")??;
     let parent = args.output.unwrap_or_else(|| PathBuf::from("."));
-    let session = start_session(
-        lan.as_ref(),
-        args.port,
-        !magnet.trackers.is_empty(),
-        parent.clone(),
-    )
-    .await?;
-    // Keep tracker query parameters escaped exactly as supplied.
-    let link = if lan.is_some() {
+    let session = network
+        .start_session(args.port, !magnet.trackers.is_empty(), parent.clone())
+        .await?;
+    // Strip all discovery parameters from peer links, including appended trackers.
+    let link = if network.mode != Mode::Public {
         format!("magnet:?xt=urn:btih:{}", hash.as_string())
     } else {
         uri.to_owned()
     };
-    let timeout = Duration::from_secs(args.timeout.unwrap_or(300));
     let result = tokio::select! {
-        r = receive(&session, link, peer, &parent, timeout) => r,
+        r = receive(&session, link, network, &parent, timeout) => r,
         _ = tokio::signal::ctrl_c() => Err(anyhow::anyhow!("download cancelled; any partial files were kept")),
     };
     session.stop().await;
@@ -80,12 +64,18 @@ fn check_component(name: &str) -> Result<()> {
 async fn receive(
     session: &Arc<Session>,
     link: String,
-    peer: Option<SocketAddrV4>,
+    network: Network,
     parent: &Path,
     timeout: Duration,
 ) -> Result<PathBuf> {
-    let peers = peer.into_iter().map(Into::into).collect();
-    let meta = setup::metadata(session, link, peers, peer.is_some(), timeout).await?;
+    let meta = setup::metadata(
+        session,
+        link,
+        network.peers,
+        network.mode == Mode::Lan,
+        timeout,
+    )
+    .await?;
     let name = meta.info.name().context("missing directory name")?;
     check_component(&name)?;
     for file in meta.info.iter_file_details() {
