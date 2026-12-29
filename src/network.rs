@@ -4,9 +4,10 @@ use if_addrs::{IfAddr, Interface};
 use librqbit::{DhtSessionConfig, ListenerOptions, Session, SessionOptions};
 use std::{
     io::Write,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs},
     path::PathBuf,
     sync::Arc,
+    time::Duration,
 };
 use tempfile::NamedTempFile;
 use url::Url;
@@ -41,8 +42,9 @@ impl Network {
         Self::select(args, Vec::new(), if_addrs::get_if_addrs()?)
     }
 
-    pub async fn receiver(args: &Args, url: &Url) -> Result<Self> {
+    pub async fn receiver(args: &Args, url: &Url, timeout: Duration) -> Result<Self> {
         let mut peers = Vec::new();
+        let mut names = Vec::new();
         for (_, hint) in url.query_pairs().filter(|(k, _)| k == "x.pe") {
             if let Ok(addr) = hint.parse::<SocketAddr>() {
                 ensure!(
@@ -66,11 +68,30 @@ impl Network {
                             .all(|b| b.is_ascii_alphanumeric() || b".-".contains(&b)),
                     "invalid x.pe hostname or port"
                 );
-                match tokio::net::lookup_host((host, port)).await {
-                    Ok(addrs) => peers.extend(addrs.filter(|a| usable(a.ip()))),
-                    Err(e) => eprintln!("Cannot resolve {host}: {e}"),
-                }
+                names.push((host.to_owned(), port));
             }
+        }
+        if !names.is_empty() {
+            eprintln!("Setup • resolving direct peer names");
+            // System DNS may outlive the deadline. Use one independent worker
+            // so a blocked lookup cannot hold up Tokio runtime shutdown.
+            let (tx, rx) = tokio::sync::mpsc::channel(1);
+            std::thread::Builder::new().spawn(move || {
+                for (host, port) in names {
+                    if tx.is_closed() {
+                        break;
+                    }
+                    match (host.as_str(), port).to_socket_addrs() {
+                        Ok(addrs) => {
+                            if tx.blocking_send(addrs.collect()).is_err() {
+                                break;
+                            }
+                        }
+                        Err(e) => eprintln!("Cannot resolve {host}: {e}"),
+                    }
+                }
+            })?;
+            collect_addresses(rx, &mut peers, timeout).await?;
         }
         ensure!(
             !peers.is_empty() || !(args.lan || args.direct),
@@ -268,6 +289,26 @@ impl Network {
     }
 }
 
+async fn collect_addresses(
+    mut rx: tokio::sync::mpsc::Receiver<Vec<SocketAddr>>,
+    peers: &mut Vec<SocketAddr>,
+    timeout: Duration,
+) -> Result<()> {
+    let resolve = async {
+        while let Some(addrs) = rx.recv().await {
+            peers.extend(addrs.into_iter().filter(|a| usable(a.ip())));
+        }
+    };
+    if tokio::time::timeout(timeout, resolve).await.is_err() {
+        ensure!(
+            !peers.is_empty(),
+            "Timed out resolving direct peers. Check DNS or use an IP address."
+        );
+        eprintln!("DNS timed out. Trying the available peer addresses.");
+    }
+    Ok(())
+}
+
 fn wildcard(ips: &[IpAddr]) -> IpAddr {
     if ips.iter().any(IpAddr::is_ipv6) {
         Ipv6Addr::UNSPECIFIED.into()
@@ -439,10 +480,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn slow_dns_keeps_other_peer_hints() -> Result<()> {
+        let (_tx, rx) = tokio::sync::mpsc::channel(1);
+        let literal = "[::1]:123".parse()?;
+        let mut peers = vec![literal];
+        collect_addresses(rx, &mut peers, Duration::ZERO).await?;
+        assert_eq!(peers, vec![literal]);
+        let (_tx, rx) = tokio::sync::mpsc::channel(1);
+        assert!(
+            collect_addresses(rx, &mut Vec::new(), Duration::ZERO)
+                .await
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn direct_disables_dht_and_pins_peer_ips() -> Result<()> {
         let args = Args::try_parse_from(["ezt", "--direct", "magnet:"])?;
         let url = Url::parse("magnet:?x.pe=%5B::1%5D%3A42&x.pe=127.0.0.1:43")?;
-        let network = Network::receiver(&args, &url).await?;
+        let network = Network::receiver(&args, &url, Duration::from_secs(1)).await?;
         let session = network.start_session(0, false, PathBuf::new()).await?;
         assert!(session.get_dht().is_none());
         let allowed = session.allowlist.as_ref().unwrap();

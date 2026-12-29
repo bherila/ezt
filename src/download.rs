@@ -29,9 +29,7 @@ pub async fn run(args: Args) -> Result<()> {
     let hash = magnet.as_id20().context("expected a v1 magnet")?;
     let url = Url::parse(uri)?;
     let timeout = Duration::from_secs(args.timeout.unwrap_or(300));
-    let network = tokio::time::timeout(timeout, Network::receiver(&args, &url))
-        .await
-        .context("Timed out resolving direct peers. Check DNS or use an IP address.")??;
+    let network = Network::receiver(&args, &url, timeout).await?;
     let parent = args.output.unwrap_or_else(|| PathBuf::from("."));
     let session = network
         .start_session(args.port, !magnet.trackers.is_empty(), parent.clone())
