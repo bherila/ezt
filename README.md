@@ -1,7 +1,7 @@
 # ezt
 
 Share a directory for as long as a terminal is open. Run one executable on
-the sending machine, paste its magnet link into ezt on the receiving
+the sending machine, paste the printed download command on the receiving
 machine, and press **Ctrl-C** on the sender when the copy finishes.
 You can also use another BitTorrent client.
 
@@ -29,8 +29,12 @@ Run this on the sender.
 ./ezt --lan ~/Photos
 ```
 
-On the receiver, paste the entire magnet between quotes so the shell keeps
-the ampersands intact. The following forms are equivalent.
+Copy the printed `ezt --download --lan 'magnet:…'` command to the receiver.
+If ezt is in the current directory instead of on your PATH, use `./ezt`
+or `.\ezt.exe` in place of `ezt`. Keep the quotes around the link so the
+shell preserves the ampersands. Append `-o ~/Downloads` to choose a location.
+
+Both examples below download the same LAN link.
 
 ```sh
 ./ezt 'magnet:?xt=...' -o ~/Downloads
@@ -132,7 +136,7 @@ ezt uses IPv4 and doesn't configure your router.
   directories are skipped. Names must be UTF-8. Permissions aren't copied.
 - The sender reads the files once to build a v1 torrent in memory and again
   to verify it. Keep them unchanged until the transfer finishes.
-- Progress and upload statistics go to stderr. On the sender only the magnet goes to
+- The download command and progress go to stderr. Only the magnet goes to
   stdout, so `./ezt --lan ~/Photos > link.txt` works. Keep that file outside
   the shared tree.
 - Ctrl-C stops this seed. Files already copied to other peers stay with them.

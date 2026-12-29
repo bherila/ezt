@@ -3,6 +3,7 @@ import http.server
 import os
 from pathlib import Path
 import queue
+import shlex
 import signal
 import struct
 import subprocess
@@ -42,7 +43,7 @@ def check(binary, root, tracker, lan):
     args = ["--lan", "--bind", "127.0.0.1"] if lan else []
     url = f"http://127.0.0.1:{tracker.server_port}/announce?test=a%26b&key2=ok"
     with subprocess.Popen(
-        [binary, *args, src], stdout=subprocess.PIPE, text=True,
+        [binary, *args, src], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         env=dict(os.environ, EZT_TRACKER=url),
     ) as proc:
         try:
@@ -50,13 +51,15 @@ def check(binary, root, tracker, lan):
             assert magnet.startswith("magnet:?xt=urn:btih:"), magnet
             params = lt.parse_magnet_uri(magnet)
             if not lan:
+                command = next(line for line in proc.stderr if line.startswith("ezt --download"))
+                assert shlex.split(command) == ["ezt", "--download", magnet]
                 assert params.trackers == [url], params.trackers
                 announce = tracker.announces.get(timeout=20)
                 assert announce["left"] == ["0"], announce["left"]
                 tracker.seed_port = int(announce["port"][0])
                 assert tracker.seed_port > 0
                 dest = root / "tracker-copy"
-                subprocess.run([binary, magnet, "-o", dest], check=True, timeout=30)
+                subprocess.run([binary, *shlex.split(command)[1:], "-o", dest], check=True, timeout=30)
                 for name in ["first", "nested/café", "zero"]:
                     assert (dest / src.name / name).read_bytes() == (src / name).read_bytes()
                 return

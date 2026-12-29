@@ -227,6 +227,11 @@ async fn serve(
     eprintln!("Seeding on {addr} • Ctrl-C to stop");
     println!("{magnet}");
     std::io::stdout().flush()?;
+    // The magnet is generated locally with URL-encoded names and trackers.
+    // Keep stdout machine-readable, even when redirecting it to a link file.
+    let flags = if lan.is_some() { " --lan" } else { "" };
+    eprintln!("Run on the receiving machine:");
+    eprintln!("ezt --download{flags} '{magnet}'");
     let status = ProgressBar::new_spinner();
     let mut refresh = tokio::time::interval(Duration::from_secs(1));
     let stop = tokio::signal::ctrl_c();
