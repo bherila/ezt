@@ -412,6 +412,19 @@ mod tests {
         Ok(())
     }
 
+    // Synthetic interfaces don't exercise if-addrs' feature-gated filtering.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn enumeration_includes_kernel_link_local_addresses() -> Result<()> {
+        let Ok(addresses) = std::fs::read_to_string("/proc/net/if_inet6") else {
+            return Ok(());
+        };
+        if addresses.lines().any(|line| line.starts_with("fe80")) {
+            assert!(if_addrs::get_if_addrs()?.iter().any(|i| needs_zone(i.ip())));
+        }
+        Ok(())
+    }
+
     #[test]
     fn link_local_zone_is_only_used_on_this_machine() -> Result<()> {
         let args = Args::try_parse_from(["ezt", "--lan", "folder"])?;
