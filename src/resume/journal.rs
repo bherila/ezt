@@ -51,7 +51,9 @@ fn fingerprints(offset: u64, mut data: &[u8]) -> impl Iterator<Item = [u8; FINGE
 fn intent(offset: u64, before: &[u8], after: &[u8]) -> [u8; RECORD] {
     let mut record = [0; RECORD];
     for (pair, (old, new)) in record
-        .chunks_exact_mut(2 * FINGERPRINT)
+        .as_chunks_mut::<{ 2 * FINGERPRINT }>()
+        .0
+        .iter_mut()
         .zip(fingerprints(offset, before).zip(fingerprints(offset, after)))
     {
         pair[..FINGERPRINT].copy_from_slice(&old);
