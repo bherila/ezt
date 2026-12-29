@@ -1,0 +1,81 @@
+use super::*;
+use librqbit::{CloneToOwned, torrent_from_bytes};
+
+fn fixture() -> Result<(tempfile::TempDir, Info)> {
+    let src = tempfile::tempdir()?;
+    fs::write(src.path().join(".ezt-resume"), b"data")?;
+    fs::write(src.path().join("payload"), b"tail")?;
+    let bytes = crate::Source::scan(src.path())?.torrent("test", None)?;
+    let info = torrent_from_bytes(&bytes)?
+        .clone_to_owned(None)
+        .info
+        .data
+        .validate()?;
+    Ok((tempfile::tempdir()?, info))
+}
+
+#[test]
+fn insufficient_space_before_writing() {
+    assert!(check_space(123, 122).is_err());
+    assert!(check_space(123, 123).is_ok());
+}
+
+#[test]
+fn interrupted_piece_crosses_file_boundary_and_marker_name_is_payload() -> Result<()> {
+    let (root, info) = fixture()?;
+    let dest = root.path().join("test");
+    let open = |resume| Destination::open(dest.clone(), info.clone(), &[4; 20], resume);
+    assert!(open(true).is_err());
+    assert!(!dest.exists());
+    let initial = open(false)?;
+    assert!(open(true).is_err());
+    initial.pwrite_all(0, 0, b"data")?;
+    drop(initial);
+    let second = open(true)?;
+    assert!(second.verify().is_err());
+    second.pwrite_all(1, 0, b"tail")?;
+    second.verify()?;
+    fs::write(dest.join("payload"), b"edit")?;
+    assert!(second.pwrite_all(1, 0, b"tail").is_err());
+    assert_eq!(fs::read(dest.join("payload"))?, b"edit");
+    assert!(second.verify().is_err());
+    fs::write(dest.join("payload"), b"tail")?;
+    second.verify()?;
+    second.finish()?;
+    assert_eq!(fs::read(dest.join(".ezt-resume"))?, b"data");
+    assert!(!dest.join(".ezt-resume-1").exists());
+    Ok(())
+}
+
+#[test]
+fn rejects_changed_missing_and_linked_content_without_touching_it() -> Result<()> {
+    let (root, info) = fixture()?;
+    let dest = root.path().join("test");
+    let open = |resume| Destination::open(dest.clone(), info.clone(), &[4; 20], resume);
+    let first = open(false)?;
+    first.pwrite_all(1, 0, b"tail")?;
+    drop(first);
+    let p = dest.join("payload");
+    for data in [b"\0\0\0\0".as_slice(), b"edited", b"us"] {
+        fs::write(&p, data)?;
+        assert!(open(true).is_err());
+        assert_eq!(fs::read(&p)?, data);
+    }
+    fs::write(&p, b"tail")?;
+    let copy = root.path().join("outside");
+    fs::hard_link(&p, &copy)?;
+    assert!(open(true).is_err());
+    fs::remove_file(&p)?;
+    assert!(open(true).is_err());
+    assert!(!p.exists());
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&copy, &p)?;
+        assert!(open(true).is_err());
+        fs::remove_file(&p)?;
+    }
+    fs::write(&p, b"tail")?;
+    assert!(open(true).is_err());
+    assert_eq!(fs::read(copy)?, b"tail");
+    Ok(())
+}

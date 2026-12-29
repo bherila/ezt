@@ -1,5 +1,6 @@
 mod download;
 mod network;
+mod resume;
 mod setup;
 mod source;
 mod transfer;
@@ -24,6 +25,9 @@ struct Args {
     /// Require a magnet (also detected automatically).
     #[arg(short, long)]
     download: bool,
+    /// Continue a matching interrupted download in its original directory.
+    #[arg(long)]
+    resume: bool,
     /// Parent directory for downloads (default: current directory).
     #[arg(short, long, value_name = "DIR")]
     output: Option<PathBuf>,
@@ -75,6 +79,7 @@ fn main() -> Result<()> {
         return tokio::runtime::Runtime::new()?.block_on(download::run(args));
     }
     ensure!(args.timeout.is_none(), "--timeout is only for downloads");
+    ensure!(!args.resume, "--resume is only for downloads");
     ensure!(args.output.is_none(), "--output is only for downloads");
     let network = Network::sender(&args)?;
     let tracker = if network.mode == Mode::Public {

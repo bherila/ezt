@@ -1,13 +1,15 @@
 use crate::{
     Args,
     network::{Mode, Network},
+    resume::Destination,
     setup,
     transfer::Transfer,
 };
 use anyhow::{Context, Result, bail, ensure};
-use librqbit::{AddTorrent, AddTorrentOptions, Magnet, Session};
+use indicatif::BinaryBytes;
+use librqbit::{AddTorrent, AddTorrentOptions, Magnet, Session, storage::StorageFactoryExt};
 use std::{
-    fs, io,
+    io,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -41,7 +43,7 @@ pub async fn run(args: Args) -> Result<()> {
         uri.to_owned()
     };
     let result = tokio::select! {
-        r = receive(&session, link, network, &parent, timeout) => r,
+        r = receive(&session, link, network, &parent, timeout, args.resume) => r,
         _ = tokio::signal::ctrl_c() => Err(anyhow::anyhow!("download cancelled; any partial files were kept")),
     };
     session.stop().await;
@@ -67,6 +69,7 @@ async fn receive(
     network: Network,
     parent: &Path,
     timeout: Duration,
+    resume: bool,
 ) -> Result<PathBuf> {
     let meta = setup::metadata(
         session,
@@ -85,16 +88,21 @@ async fn receive(
         }
     }
     let dest = parent.join(name.as_ref());
-    fs::create_dir_all(parent)?;
-    fs::create_dir(&dest)
-        .with_context(|| format!("cannot create {dest:?}; choose an unused destination with -o"))?;
+    let name = name.into_owned();
+    let total = meta.info.lengths().total_length();
+    let path = dest.clone();
+    let storage = tokio::task::spawn_blocking(move || {
+        Destination::open(path, meta.info, &meta.info_hash.0, resume)
+    })
+    .await??;
     eprintln!("Downloading into {dest:?}");
-    let total = meta.info.iter_file_lengths().sum();
     let handle = session
         .add_torrent(
             AddTorrent::from_bytes(meta.torrent_bytes),
             Some(AddTorrentOptions {
-                sub_folder: Some(name.into_owned()),
+                sub_folder: Some(name),
+                storage_factory: Some(storage.clone().boxed()),
+                paused: true,
                 initial_peers: Some(meta.seen_peers),
                 ..Default::default()
             }),
@@ -102,6 +110,18 @@ async fn receive(
         .await?
         .into_handle()
         .context("could not start download")?;
+    handle.wait_until_initialized().await?;
+    let initial = handle.stats();
+    if resume {
+        eprintln!(
+            "Reused {} verified • {} remaining",
+            BinaryBytes(initial.progress_bytes),
+            BinaryBytes(total - initial.progress_bytes)
+        );
+    }
+    if !initial.finished {
+        session.unpause(&handle).await?;
+    }
     let mut wait = setup::PayloadWait::default();
     let status = Transfer::receiving(total);
     let mut timer = tokio::time::interval(Duration::from_millis(200));
@@ -112,6 +132,9 @@ async fn receive(
             bail!("{err}")
         }
         if stats.finished {
+            let files = storage.clone();
+            tokio::task::spawn_blocking(move || files.verify()).await??;
+            storage.finish()?;
             status.finish(&stats);
             break;
         }
