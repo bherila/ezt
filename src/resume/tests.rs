@@ -38,13 +38,15 @@ fn interrupted_piece_crosses_file_boundary_and_marker_name_is_payload() -> Resul
     let initial = open(false)?;
     assert!(open(true).is_err());
     initial.pwrite_all(0, 0, b"data")?;
+    initial.0.journal.flush(&initial)?;
     drop(initial);
     let second = open(true)?;
     assert!(second.verify().is_err());
     second.pwrite_all(1, 0, b"tail")?;
     second.verify()?;
     fs::write(dest.join("payload"), b"edit")?;
-    assert!(second.pwrite_all(1, 0, b"tail").is_err());
+    second.pwrite_all(1, 0, b"tail")?;
+    assert!(second.0.journal.flush(&second).is_err());
     assert_eq!(fs::read(dest.join("payload"))?, b"edit");
     assert!(second.verify().is_err());
     fs::write(dest.join("payload"), b"tail")?;
@@ -70,6 +72,7 @@ fn rejects_changed_missing_and_linked_content_without_touching_it() -> Result<()
     };
     let first = open(false)?;
     first.pwrite_all(1, 0, b"tail")?;
+    first.0.journal.flush(&first)?;
     drop(first);
     let p = dest.join("payload");
     for data in [b"\0\0\0\0".as_slice(), b"edited", b"us"] {
@@ -104,6 +107,7 @@ fn cancelling_a_disk_scan_keeps_the_resume_record() -> Result<()> {
     let files = Destination::open(dest.clone(), info.clone(), &[4; 20], false, cancel.clone())?;
     files.pwrite_all(0, 0, b"data")?;
     files.pwrite_all(1, 0, b"tail")?;
+    files.0.journal.flush(&files)?;
     cancel.cancel();
     assert!(files.check(false).is_err());
     assert!(files.check(true).is_err());

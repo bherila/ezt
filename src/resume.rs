@@ -123,7 +123,6 @@ struct Partial {
     offsets: Vec<u64>,
     journal: Journal,
     marker_path: PathBuf,
-    resume: bool,
     cancel: CancellationToken,
 }
 
@@ -140,7 +139,9 @@ impl Destination {
         if !resume {
             fs::create_dir_all(parent)?;
             check_space(
-                info.lengths().total_length().saturating_add(size),
+                info.iter_file_details()
+                    .filter(|f| !f.attrs().padding)
+                    .fold(size, |total, file| total.saturating_add(file.len)),
                 fs2::available_space(parent)?,
             )?;
             fs::create_dir(&dest).with_context(|| format!(
@@ -195,7 +196,6 @@ impl Destination {
             offsets,
             journal,
             marker_path,
-            resume,
             cancel,
         }));
         if resume {
@@ -278,10 +278,7 @@ impl Destination {
 
     pub fn verify(&self) -> Result<()> {
         let p = &self.0;
-        for file in p.files.iter().flatten() {
-            self.check_running()?;
-            file.sync_data()?;
-        }
+        p.journal.flush(self)?;
         self.check(true)?;
         ensure!(
             p.dest.symlink_metadata()?.is_dir(),
@@ -330,6 +327,9 @@ impl TorrentStorage for Destination {
         Ok(())
     }
     fn pread_exact(&self, id: usize, offset: u64, buf: &mut [u8]) -> Result<()> {
+        // rqbit reads a piece back from storage to verify it before it
+        // can count the piece as received or offer it to other peers.
+        self.0.journal.flush(self)?;
         self.file(id)?.pread_exact(offset, buf)
     }
     fn pwrite_all_vectored(&self, id: usize, offset: u64, bufs: [IoSlice<'_>; 2]) -> Result<usize> {
@@ -345,7 +345,7 @@ impl TorrentStorage for Destination {
         if data.is_empty() {
             return Ok(());
         }
-        let file = self.file(id)?;
+        self.file(id)?;
         let p = &self.0;
         let pos = p.offsets[id] + offset;
         let end = p
@@ -357,13 +357,7 @@ impl TorrentStorage for Destination {
             data.len() as u64 == p.journal.block_remaining(pos).min(end - pos),
             "unexpected download block length"
         );
-        if p.resume {
-            // Recheck the range in case it was edited after the initial scan.
-            let mut old = vec![0; data.len()];
-            file.pread_exact(offset, &mut old)?;
-            p.journal.check(id, pos, &old)?;
-        }
-        p.journal.write(id, pos, file, offset, data)
+        p.journal.stage(self, id, pos, offset, data)
     }
     fn ensure_file_length(&self, id: usize, len: u64) -> Result<()> {
         ensure!(
