@@ -16,9 +16,15 @@ const HEADER: u64 = 44; // "ezt1", raw info hash, digest of file identities
 // through a torrent block. Only committed writes require all new bytes.
 const SECTOR: usize = 512;
 const SECTORS: usize = 16 * 1024 / SECTOR + 1;
-const FINGERPRINT: usize = 8;
-const COMMITTED: usize = SECTORS * 2 * FINGERPRINT;
-const RECORD: usize = COMMITTED + 1;
+// Keep a replacement intent and its commit byte in ONE aligned sector.
+// A sector-granular interruption leaves the previous record or the entire
+// replacement, which also identifies the old contents until commit.
+const FINGERPRINT: usize = 7;
+const DIGEST: usize = SECTORS * 2 * FINGERPRINT;
+const RECORD: usize = SECTOR;
+const COMMITTED: usize = RECORD - 1;
+const TABLE: u64 = SECTOR as u64;
+const _: () = assert!(DIGEST + 20 <= COMMITTED && HEADER <= TABLE);
 const BATCH: usize = 512; // at most 8 MiB of uncheckpointed payload
 
 struct Block {
@@ -50,7 +56,7 @@ fn fingerprints(offset: u64, mut data: &[u8]) -> impl Iterator<Item = [u8; FINGE
 
 fn intent(offset: u64, before: &[u8], after: &[u8]) -> [u8; RECORD] {
     let mut record = [0; RECORD];
-    for (pair, (old, new)) in record
+    for (pair, (old, new)) in record[..DIGEST]
         .as_chunks_mut::<{ 2 * FINGERPRINT }>()
         .0
         .iter_mut()
@@ -59,6 +65,7 @@ fn intent(offset: u64, before: &[u8], after: &[u8]) -> [u8; RECORD] {
         pair[..FINGERPRINT].copy_from_slice(&old);
         pair[FINGERPRINT..].copy_from_slice(&new);
     }
+    record[DIGEST..DIGEST + 20].copy_from_slice(&Sha1::digest(after));
     record
 }
 
@@ -74,7 +81,7 @@ pub struct Journal {
 impl Journal {
     pub fn size(info: &Info) -> u64 {
         // Each file boundary can split one block into two records.
-        HEADER
+        TABLE
             + RECORD as u64
                 * (u64::from(info.lengths().total_chunks())
                     + info.iter_file_lengths().count() as u64)
@@ -131,7 +138,7 @@ impl Journal {
     fn slot(&self, id: usize, pos: u64) -> u64 {
         let index =
             (pos / self.piece) * self.piece.div_ceil(self.block) + (pos % self.piece) / self.block;
-        HEADER + RECORD as u64 * (index + id as u64)
+        TABLE + RECORD as u64 * (index + id as u64)
     }
 
     pub fn check(&self, id: usize, pos: u64, offset: u64, data: &[u8]) -> Result<()> {
@@ -141,11 +148,18 @@ impl Journal {
         // unsynced block. Refuse a sector matching neither side of our write.
         let committed = record[COMMITTED];
         ensure!(committed <= 1, "invalid resume record at byte {pos}");
+        if committed == 1 {
+            ensure!(
+                record[DIGEST..DIGEST + 20] == Sha1::digest(data)[..],
+                "partial content changed at byte {pos}"
+            );
+            return Ok(());
+        }
         for (i, actual) in fingerprints(offset, data).enumerate() {
             let start = i * 2 * FINGERPRINT;
             let pair = &record[start..start + 2 * FINGERPRINT];
             ensure!(
-                actual == pair[FINGERPRINT..] || (committed == 0 && actual == pair[..FINGERPRINT]),
+                actual == pair[FINGERPRINT..] || actual == pair[..FINGERPRINT],
                 "partial content changed at byte {pos}"
             );
         }
@@ -280,6 +294,34 @@ impl Journal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replacing_a_committed_record_cannot_split_its_commit_flag() -> Result<()> {
+        let journal = Journal {
+            file: tempfile::tempfile()?,
+            pending: Mutex::default(),
+            piece: 262144,
+            block: 16384,
+        };
+        let old = vec![1; 16384];
+        let replacement = vec![2; 16384];
+        for id in [0, 1, 33] {
+            let pos = (id * 16384) as u64;
+            let slot = journal.slot(id, pos);
+            let mut prior = intent(0, &vec![0; old.len()], &old);
+            prior[COMMITTED] = 1;
+            journal.file.pwrite_all(slot, &prior)?;
+            journal.check(id, pos, 0, &old)?;
+            // Simulate only the first sector persisting before any payload.
+            let first = SECTOR - slot as usize % SECTOR;
+            let next = intent(0, &old, &replacement);
+            journal.file.pwrite_all(slot, &next[..first])?;
+            journal.check(id, pos, 0, &old)?;
+            journal.check(id, pos, 0, &replacement)?;
+            assert_eq!(first, RECORD);
+        }
+        Ok(())
+    }
 
     #[test]
     fn torn_sector_writes_allow_only_the_recorded_bytes() -> Result<()> {
