@@ -14,7 +14,7 @@ use std::{
 const HEADER: u64 = 44; // "ezt1", raw info hash, digest of file identities
 const RECORD: u64 = 41; // intended hash, previous hash, committed byte
 const COMMITTED: usize = 40;
-const BATCH: usize = 64; // at most 64 BitTorrent blocks (1 MiB) of pending data
+const BATCH: usize = 512; // at most 8 MiB of uncheckpointed payload
 
 struct Block {
     id: usize,
@@ -107,6 +107,34 @@ impl Journal {
                 || (record[COMMITTED] <= 1 && record[..20] == hash[..]),
             "partial content changed at byte {pos}"
         );
+        Ok(())
+    }
+
+    // A piece check or upload must see recent blocks without forcing a
+    // checkpoint. Only read the ranges outside the pending batch from disk.
+    pub fn read(&self, dest: &Destination, id: usize, offset: u64, buf: &mut [u8]) -> Result<()> {
+        let file = dest.file(id)?;
+        let pending = self.pending.lock().unwrap();
+        if pending.is_empty() || buf.is_empty() {
+            return file.pread_exact(offset, buf);
+        }
+        let pos = dest.0.offsets[id] + offset;
+        let end = pos + buf.len() as u64;
+        let slots = self.slot(id, pos)..=self.slot(id, end - 1);
+        let mut cursor = 0;
+        for block in pending.range(slots).map(|(_, block)| block) {
+            let start = block.pos.saturating_sub(pos) as usize;
+            let skip = pos.saturating_sub(block.pos) as usize;
+            let n = (buf.len() - start).min(block.data.len() - skip);
+            if start > cursor {
+                file.pread_exact(offset + cursor as u64, &mut buf[cursor..start])?;
+            }
+            buf[start..start + n].copy_from_slice(&block.data[skip..skip + n]);
+            cursor = start + n;
+        }
+        if cursor < buf.len() {
+            file.pread_exact(offset + cursor as u64, &mut buf[cursor..])?;
+        }
         Ok(())
     }
 

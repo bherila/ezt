@@ -354,10 +354,7 @@ impl TorrentStorage for Destination {
         Ok(())
     }
     fn pread_exact(&self, id: usize, offset: u64, buf: &mut [u8]) -> Result<()> {
-        // rqbit reads a piece back from storage to verify it before it
-        // can count the piece as received or offer it to other peers.
-        self.0.journal.flush(self)?;
-        self.file(id)?.pread_exact(offset, buf)
+        self.0.journal.read(self, id, offset, buf)
     }
     fn pwrite_all_vectored(&self, id: usize, offset: u64, bufs: [IoSlice<'_>; 2]) -> Result<usize> {
         if bufs[1].is_empty() {

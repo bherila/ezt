@@ -66,6 +66,10 @@ and how much remains, and verifies the completed download before success.
 Unrelated files are left alone. If the files conflict or the resume data
 is missing, keep the old folder and pick a different parent with `-o`.
 
+ezt buffers up to 8 MiB of file data between checkpoints. Piece checks
+read pending blocks from memory. After interruption, the receiver can
+download a recent batch again. It verifies the finished files on disk.
+
 On filesystems that support sparse files, unwritten regions can take
 little or no disk space. The receiver skips unchanged blocks, including
 zeros in those regions. The free-space check still budgets for a full

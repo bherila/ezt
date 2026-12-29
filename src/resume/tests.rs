@@ -141,3 +141,50 @@ fn unchanged_blocks_leave_the_resume_record_alone() -> Result<()> {
     assert_eq!(snapshot()?, written);
     Ok(())
 }
+
+#[test]
+fn piece_reads_do_not_force_a_checkpoint() -> Result<()> {
+    let src = tempfile::tempdir()?;
+    let block = 16 * 1024;
+    let mut data = vec![0; 4 * block];
+    data[block..2 * block].fill(11);
+    data[3 * block..].fill(33);
+    fs::write(src.path().join("payload"), &data)?;
+    let bytes = crate::Source::scan(src.path())?.torrent("test", None)?;
+    let info = torrent_from_bytes(&bytes)?
+        .clone_to_owned(None)
+        .info
+        .data
+        .validate()?;
+    let tmp = tempfile::tempdir()?;
+    let dest = tmp.path().join("test");
+    let open = |resume| {
+        Destination::open(
+            dest.clone(),
+            info.clone(),
+            &[3; 20],
+            resume,
+            CancellationToken::new(),
+        )
+    };
+    let files = open(false)?;
+    let stage = |files: &Destination| -> Result<()> {
+        for i in [3, 1] {
+            files.pwrite_all(0, (i * block) as u64, &data[i * block..(i + 1) * block])?;
+        }
+        Ok(())
+    };
+    stage(&files)?;
+    for range in [0..data.len(), block + 1..3 * block + 1, 1..block + 2] {
+        let mut bytes = vec![0; range.len()];
+        files.pread_exact(0, range.start as u64, &mut bytes)?;
+        assert_eq!(bytes, data[range]);
+    }
+    assert!(fs::read(dest.join("payload"))?.iter().all(|&b| b == 0));
+    drop(files);
+    let retry = open(true)?;
+    stage(&retry)?;
+    retry.verify()?;
+    assert_eq!(fs::read(dest.join("payload"))?, data);
+    retry.finish()
+}
