@@ -40,18 +40,18 @@ def check(binary, root, tracker, lan):
     if os.name != "nt":
         (src / "link").symlink_to(root / "outside")
         (root / "outside").write_text("excluded")
-    args = ["--lan", "--bind", "127.0.0.1"] if lan else []
+    args = ["--magnet", "--lan", "--bind", "127.0.0.1"] if lan else []
     url = f"http://127.0.0.1:{tracker.server_port}/announce?test=a%26b&key2=ok"
     with subprocess.Popen(
-        [binary, *args, src], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        [binary, *args, src], stdout=subprocess.PIPE, text=True,
         env=dict(os.environ, EZT_TRACKER=url),
     ) as proc:
         try:
-            magnet = proc.stdout.readline().strip()
+            command = proc.stdout.readline().strip()
+            magnet = command if lan else shlex.split(command)[-1]
             assert magnet.startswith("magnet:?xt=urn:btih:"), magnet
             params = lt.parse_magnet_uri(magnet)
             if not lan:
-                command = next(line for line in proc.stderr if line.startswith("ezt --download"))
                 assert shlex.split(command) == ["ezt", "--download", magnet]
                 assert params.trackers == [url], params.trackers
                 announce = tracker.announces.get(timeout=20)

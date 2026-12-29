@@ -63,7 +63,7 @@ one printed by the sender, keeping the quotes.
 
 ```sh
 # Sender
-./ezt --lan ~/Photos > link.txt
+./ezt --lan --magnet ~/Photos > link.txt
 
 # Receiver, after copying link.txt to this machine
 ./ezt -o ~/Downloads - < link.txt
@@ -136,9 +136,9 @@ ezt uses IPv4 and doesn't configure your router.
   directories are skipped. Names must be UTF-8. Permissions aren't copied.
 - The sender reads the files once to build a v1 torrent in memory and again
   to verify it. Keep them unchanged until the transfer finishes.
-- The download command and progress go to stderr. Only the magnet goes to
-  stdout, so `./ezt --lan ~/Photos > link.txt` works. Keep that file outside
-  the shared tree.
+- Progress goes to stderr. The sender prints the download command to stdout.
+  Add `--magnet` in any mode to get the raw link for other clients. Keep
+  any saved link outside the shared tree.
 - Ctrl-C stops this seed. Files already copied to other peers stay with them.
 
 ## Build and test

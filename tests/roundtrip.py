@@ -15,12 +15,12 @@ def transfer(binary, root):
         (src / name).write_bytes(data)
     flags = ["--lan", "--port", "0", "--bind", "127.0.0.1"]
     env = dict(os.environ, EZT_TRACKER="invalid")
-    with subprocess.Popen([binary, src, *flags], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    with subprocess.Popen([binary, src, *flags], stdout=subprocess.PIPE,
                           text=True, encoding="utf-8", env=env) as sender:
         try:
-            magnet = sender.stdout.readline().strip()
+            command = sender.stdout.readline().strip()
+            magnet = shlex.split(command)[-1]
             assert "x.pe=127.0.0.1:" in magnet
-            command = next(line for line in sender.stderr if line.startswith("ezt --download"))
             assert shlex.split(command) == ["ezt", "--download", "--lan", magnet]
             stripped = magnet.split("&x.pe=")[0]
             rejected = subprocess.run([binary, "--lan", stripped], timeout=5,

@@ -28,6 +28,9 @@ struct Args {
     /// Parent directory for downloads (default: current directory).
     #[arg(short, long, value_name = "DIR")]
     output: Option<PathBuf>,
+    /// Print just the raw magnet instead of a download command when sending.
+    #[arg(long, conflicts_with = "download")]
+    magnet: bool,
     /// Only accept this LAN's peers. Ignore EZT_TRACKER and disable DHT.
     #[arg(long)]
     lan: bool,
@@ -102,6 +105,7 @@ fn main() -> Result<()> {
         || args.input.as_os_str() == "-"
         || args.input.to_string_lossy().starts_with("magnet:")
     {
+        ensure!(!args.magnet, "--magnet is only for sending");
         return tokio::runtime::Runtime::new()?.block_on(download::run(args));
     }
     ensure!(args.output.is_none(), "--output is only for downloads");
@@ -118,7 +122,15 @@ fn main() -> Result<()> {
     eprintln!("Scanning {name:?} (including hidden files)");
     let source = Source::scan(&root)?;
     let torrent = source.torrent(name, tracker.as_deref())?;
-    tokio::runtime::Runtime::new()?.block_on(serve(source, name, torrent, tracker, lan, args.port))
+    tokio::runtime::Runtime::new()?.block_on(serve(
+        source,
+        name,
+        torrent,
+        tracker,
+        lan,
+        args.port,
+        args.magnet,
+    ))
 }
 
 async fn start_session(
@@ -179,6 +191,7 @@ async fn serve(
     tracker: Option<String>,
     lan: Option<Ifv4Addr>,
     port: u16,
+    raw_magnet: bool,
 ) -> Result<()> {
     let session = start_session(lan.as_ref(), port, tracker.is_some(), PathBuf::new()).await?;
     let addr = session.listen_addr().context("missing peer listener")?;
@@ -225,13 +238,15 @@ async fn serve(
         magnet.push_str(&format!("&x.pe={addr}"));
     }
     eprintln!("Seeding on {addr} • Ctrl-C to stop");
-    println!("{magnet}");
+    if raw_magnet {
+        println!("{magnet}");
+    } else {
+        // Names and tracker URLs above are percent-encoded before quoting.
+        let flags = if lan.is_some() { " --lan" } else { "" };
+        eprintln!("Run on the receiving machine:");
+        println!("ezt --download{flags} '{magnet}'");
+    }
     std::io::stdout().flush()?;
-    // The magnet is generated locally with URL-encoded names and trackers.
-    // Keep stdout machine-readable, even when redirecting it to a link file.
-    let flags = if lan.is_some() { " --lan" } else { "" };
-    eprintln!("Run on the receiving machine:");
-    eprintln!("ezt --download{flags} '{magnet}'");
     let status = ProgressBar::new_spinner();
     let mut refresh = tokio::time::interval(Duration::from_secs(1));
     let stop = tokio::signal::ctrl_c();
