@@ -1,7 +1,6 @@
-use crate::{Args, lan_interface, start_session, transfer::Transfer};
+use crate::{Args, lan_interface, setup, start_session, transfer::Transfer};
 use anyhow::{Context, Result, bail, ensure};
-use indicatif::ProgressBar;
-use librqbit::{AddTorrent, AddTorrentOptions, AddTorrentResponse, Magnet, Session};
+use librqbit::{AddTorrent, AddTorrentOptions, Magnet, Session};
 use std::{
     fs, io,
     net::SocketAddrV4,
@@ -56,8 +55,9 @@ pub async fn run(args: Args) -> Result<()> {
     } else {
         uri.to_owned()
     };
+    let timeout = Duration::from_secs(args.timeout.unwrap_or(300));
     let result = tokio::select! {
-        r = receive(&session, link, peer, &parent) => r,
+        r = receive(&session, link, peer, &parent, timeout) => r,
         _ = tokio::signal::ctrl_c() => Err(anyhow::anyhow!("download cancelled; any partial files were kept")),
     };
     session.stop().await;
@@ -82,24 +82,10 @@ async fn receive(
     link: String,
     peer: Option<SocketAddrV4>,
     parent: &Path,
+    timeout: Duration,
 ) -> Result<PathBuf> {
-    let spinner = ProgressBar::new_spinner();
-    spinner.set_message("Finding peers and fetching metadata");
-    spinner.enable_steady_tick(Duration::from_millis(100));
-    let response = session
-        .add_torrent(
-            AddTorrent::from_url(link),
-            Some(AddTorrentOptions {
-                list_only: true,
-                initial_peers: peer.map(|p| vec![p.into()]),
-                ..Default::default()
-            }),
-        )
-        .await?;
-    spinner.finish_and_clear();
-    let AddTorrentResponse::ListOnly(meta) = response else {
-        bail!("missing torrent metadata")
-    };
+    let peers = peer.into_iter().map(Into::into).collect();
+    let meta = setup::metadata(session, link, peers, peer.is_some(), timeout).await?;
     let name = meta.info.name().context("missing directory name")?;
     check_component(&name)?;
     for file in meta.info.iter_file_details() {
@@ -126,6 +112,7 @@ async fn receive(
         .await?
         .into_handle()
         .context("could not start download")?;
+    let mut wait = setup::PayloadWait::default();
     let status = Transfer::receiving(total);
     let mut timer = tokio::time::interval(Duration::from_millis(200));
     loop {
@@ -138,6 +125,10 @@ async fn receive(
             status.finish(&stats);
             break;
         }
+        wait.check(
+            stats.live.as_ref().map(|live| live.snapshot.fetched_bytes),
+            timeout,
+        )?;
         status.update(&stats);
     }
     Ok(dest)

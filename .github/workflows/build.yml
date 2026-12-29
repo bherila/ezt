@@ -38,6 +38,8 @@ jobs:
           python-version: '3.13'
       - name: Send and receive over loopback
         run: python tests/roundtrip.py target/release/ezt${{ matrix.suffix }}
+      - name: Exercise setup failure messages
+        run: python tests/connectivity.py target/release/ezt${{ matrix.suffix }}
       - name: Test with a second BitTorrent implementation
         if: matrix.platform == 'linux-x86_64'
         run: |

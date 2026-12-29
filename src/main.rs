@@ -1,4 +1,5 @@
 mod download;
+mod setup;
 mod source;
 mod transfer;
 
@@ -29,6 +30,9 @@ struct Args {
     /// Parent directory for downloads (default: current directory).
     #[arg(short, long, value_name = "DIR")]
     output: Option<PathBuf>,
+    /// Time limit per download setup stage, through first file data (default: 300).
+    #[arg(long, value_name = "SECONDS", value_parser = clap::value_parser!(u64).range(1..))]
+    timeout: Option<u64>,
     /// Print just the raw magnet instead of a download command when sending.
     #[arg(long, conflicts_with = "download")]
     magnet: bool,
@@ -109,6 +113,7 @@ fn main() -> Result<()> {
         ensure!(!args.magnet, "--magnet is only for sending");
         return tokio::runtime::Runtime::new()?.block_on(download::run(args));
     }
+    ensure!(args.timeout.is_none(), "--timeout is only for downloads");
     ensure!(args.output.is_none(), "--output is only for downloads");
     let lan = args
         .lan
