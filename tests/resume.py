@@ -91,7 +91,8 @@ def resume(root):
         assert first.read_bytes() == changed
         with first.open("r+b") as f:
             f.write(original)
-        result = subprocess.run([*retry, fresh], capture_output=True, timeout=60, check=True)
+        result = subprocess.run([*retry, fresh], capture_output=True, timeout=60)
+        assert result.returncode == 0, result.stderr
         assert re.search(rb"Reused [1-9].* verified .* [1-9].* remaining", result.stderr), result
         assert b"Download verified" in result.stderr
         assert Path(os.fsdecode(result.stdout).strip()) == dest

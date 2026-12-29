@@ -268,9 +268,11 @@ impl Destination {
                 if let Some(file) = &p.files[id] {
                     file.pread_exact(pos - entry.offset, data)?;
                     if !final_pass {
-                        p.journal.check(id, pos, data).with_context(|| {
-                            format!("checking {:?}", entry.details.filename.to_pathbuf())
-                        })?;
+                        p.journal
+                            .check(id, pos, pos - entry.offset, data)
+                            .with_context(|| {
+                                format!("checking {:?}", entry.details.filename.to_pathbuf())
+                            })?;
                     }
                 } else {
                     data.fill(0);

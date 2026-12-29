@@ -12,8 +12,13 @@ use std::{
 };
 
 const HEADER: u64 = 44; // "ezt1", raw info hash, digest of file identities
-const RECORD: u64 = 41; // intended hash, previous hash, committed byte
-const COMMITTED: usize = 40;
+// A 16 KiB block can touch 33 sectors when a file starts partway
+// through a torrent block. Only committed writes require all new bytes.
+const SECTOR: usize = 512;
+const SECTORS: usize = 16 * 1024 / SECTOR + 1;
+const FINGERPRINT: usize = 8;
+const COMMITTED: usize = SECTORS * 2 * FINGERPRINT;
+const RECORD: usize = COMMITTED + 1;
 const BATCH: usize = 512; // at most 8 MiB of uncheckpointed payload
 
 struct Block {
@@ -22,6 +27,37 @@ struct Block {
     offset: u64,
     data: Vec<u8>,
     before: Vec<u8>,
+}
+
+// Compact fingerprints detect local edits. Reuse still requires the
+// torrent's full piece hash, and a final verification reads the disk.
+fn fingerprints(offset: u64, mut data: &[u8]) -> impl Iterator<Item = [u8; FINGERPRINT]> + '_ {
+    let mut width = SECTOR - (offset % SECTOR as u64) as usize;
+    std::iter::from_fn(move || {
+        if data.is_empty() {
+            return None;
+        }
+        let (sector, rest) = data.split_at(width.min(data.len()));
+        width = SECTOR;
+        data = rest;
+        let mut fingerprint = [0; FINGERPRINT];
+        if !sector.iter().all(|&b| b == 0) {
+            fingerprint.copy_from_slice(&Sha1::digest(sector)[..FINGERPRINT]);
+        }
+        Some(fingerprint)
+    })
+}
+
+fn intent(offset: u64, before: &[u8], after: &[u8]) -> [u8; RECORD] {
+    let mut record = [0; RECORD];
+    for (pair, (old, new)) in record
+        .chunks_exact_mut(2 * FINGERPRINT)
+        .zip(fingerprints(offset, before).zip(fingerprints(offset, after)))
+    {
+        pair[..FINGERPRINT].copy_from_slice(&old);
+        pair[FINGERPRINT..].copy_from_slice(&new);
+    }
+    record
 }
 
 type Pending = BTreeMap<u64, Block>;
@@ -37,7 +73,7 @@ impl Journal {
     pub fn size(info: &Info) -> u64 {
         // Each file boundary can split one block into two records.
         HEADER
-            + RECORD
+            + RECORD as u64
                 * (u64::from(info.lengths().total_chunks())
                     + info.iter_file_lengths().count() as u64)
     }
@@ -76,6 +112,7 @@ impl Journal {
         let lengths = info.lengths();
         let first = lengths.try_validate_piece_index(0)?;
         let block = lengths.iter_chunk_infos(first).next().unwrap().size;
+        ensure!(block <= 16 * 1024, "unsupported torrent block size");
         Ok(Self {
             file,
             piece: lengths.default_piece_length().into(),
@@ -92,21 +129,24 @@ impl Journal {
     fn slot(&self, id: usize, pos: u64) -> u64 {
         let index =
             (pos / self.piece) * self.piece.div_ceil(self.block) + (pos % self.piece) / self.block;
-        HEADER + RECORD * (index + id as u64)
+        HEADER + RECORD as u64 * (index + id as u64)
     }
 
-    pub fn check(&self, id: usize, pos: u64, data: &[u8]) -> Result<()> {
-        let mut record = [0; RECORD as usize];
+    pub fn check(&self, id: usize, pos: u64, offset: u64, data: &[u8]) -> Result<()> {
+        let mut record = [0; RECORD];
         self.file.pread_exact(self.slot(id, pos), &mut record)?;
-        let hash = Sha1::digest(data);
-        // Until the payload is durable either side of a pending write is valid.
-        // An untouched sparse range has no record and must still be zero.
-        ensure!(
-            (record == [0; RECORD as usize] && data.iter().all(|&b| b == 0))
-                || (record[COMMITTED] == 0 && record[20..COMMITTED] == hash[..])
-                || (record[COMMITTED] <= 1 && record[..20] == hash[..]),
-            "partial content changed at byte {pos}"
-        );
+        // An abrupt exit can persist any subset of the sectors of an
+        // unsynced block. Refuse a sector matching neither side of our write.
+        let committed = record[COMMITTED];
+        ensure!(committed <= 1, "invalid resume record at byte {pos}");
+        for (i, actual) in fingerprints(offset, data).enumerate() {
+            let start = i * 2 * FINGERPRINT;
+            let pair = &record[start..start + 2 * FINGERPRINT];
+            ensure!(
+                actual == pair[FINGERPRINT..] || (committed == 0 && actual == pair[..FINGERPRINT]),
+                "partial content changed at byte {pos}"
+            );
+        }
         Ok(())
     }
 
@@ -179,16 +219,14 @@ impl Journal {
             let file = dest.file(block.id)?;
             block.before.resize(block.data.len(), 0);
             file.pread_exact(block.offset, &mut block.before)?;
-            self.check(block.id, block.pos, &block.before)?;
+            self.check(block.id, block.pos, block.offset, &block.before)?;
             // Keep sparse zeros unallocated and avoid rewriting matching
             // blocks of a partially downloaded piece, including its journal.
             if block.before == block.data {
                 continue;
             }
-            let mut intent = [0; RECORD as usize];
-            intent[..20].copy_from_slice(&Sha1::digest(&block.data));
-            intent[20..COMMITTED].copy_from_slice(&Sha1::digest(&block.before));
-            self.file.pwrite_all(slot, &intent)?;
+            self.file
+                .pwrite_all(slot, &intent(block.offset, &block.before, &block.data))?;
             touched.insert(block.id);
             writes.push((slot, block));
         }
@@ -225,7 +263,8 @@ impl Journal {
             .take_while(|(a, b)| a == b)
             .count();
         if actual[prefix..] == block.before[prefix..] {
-            self.file.pwrite_all(slot, &Sha1::digest(&actual))?;
+            self.file
+                .pwrite_all(slot, &intent(block.offset, &block.before, &actual))?;
             self.file.sync_data()?;
         }
         Ok(())
@@ -239,6 +278,37 @@ impl Journal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn torn_sector_writes_allow_only_the_recorded_bytes() -> Result<()> {
+        let journal = Journal {
+            file: tempfile::tempfile()?,
+            pending: Mutex::default(),
+            piece: 262144,
+            block: 16384,
+        };
+        let old = vec![1; 16384];
+        let new = vec![2; old.len()];
+        let slot = journal.slot(1, 16384);
+        for offset in [0, 127] {
+            let record = intent(offset, &old, &new);
+            journal.file.pwrite_all(slot, &record)?;
+            let check = |data: &[u8]| journal.check(1, 16384, offset, data);
+            let mut torn = old.clone();
+            let boundary = 12288 - offset as usize;
+            torn[..boundary].fill(2);
+            check(&torn)?;
+            torn[boundary + SECTOR..].fill(2);
+            check(&torn)?;
+            torn[boundary] = 3;
+            assert!(check(&torn).is_err());
+            torn[boundary] = 1;
+            journal.file.pwrite_all(slot + COMMITTED as u64, &[1])?;
+            assert!(check(&torn).is_err());
+            check(&new)?;
+        }
+        Ok(())
+    }
 
     #[test]
     fn disk_full_after_a_prefix_keeps_the_retry_safe() -> Result<()> {
@@ -257,20 +327,18 @@ mod tests {
             before: b"old!".to_vec(),
             data: b"next".to_vec(),
         };
-        let mut record = [0; RECORD as usize];
-        record[..20].copy_from_slice(&Sha1::digest(&block.data));
-        record[20..COMMITTED].copy_from_slice(&Sha1::digest(&block.before));
+        let record = intent(0, &block.before, &block.data);
         journal.file.pwrite_all(slot, &record)?;
-        journal.check(0, 0, b"old!")?;
-        journal.check(0, 0, b"next")?;
+        journal.check(0, 0, 0, b"old!")?;
+        journal.check(0, 0, 0, b"next")?;
         file.pwrite_all(0, b"ned!")?;
         journal.record_short_write(slot, &file, &block)?;
-        journal.check(0, 0, b"ned!")?;
+        journal.check(0, 0, 0, b"ned!")?;
         file.pwrite_all(0, b"edit")?;
         journal.record_short_write(slot, &file, &block)?;
-        assert!(journal.check(0, 0, b"edit").is_err());
+        assert!(journal.check(0, 0, 0, b"edit").is_err());
         journal.file.pwrite_all(slot + COMMITTED as u64, &[1])?;
-        assert!(journal.check(0, 0, b"old!").is_err());
+        assert!(journal.check(0, 0, 0, b"old!").is_err());
         Ok(())
     }
 }

@@ -69,6 +69,9 @@ is missing, keep the old folder and pick a different parent with `-o`.
 ezt buffers up to 8 MiB of file data between checkpoints. Piece checks
 read pending blocks from memory. After interruption, the receiver can
 download a recent batch again. It verifies the finished files on disk.
+The temporary journal allows about 33 KiB per MiB of data plus 529 bytes
+per file. It tracks partial writes in 512-byte sectors. If a sector itself
+is damaged or the journal is unreadable, use a new destination.
 
 On filesystems that support sparse files, unwritten regions can take
 little or no disk space. The receiver skips unchanged blocks, including
