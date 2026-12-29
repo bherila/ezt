@@ -241,7 +241,7 @@ python3 tests/roundtrip.py target/release/ezt
 python3 tests/network.py target/release/ezt
 python3 tests/connectivity.py target/release/ezt
 python3 tests/resume.py target/release/ezt
-uv run --python 3.13 --with libtorrent==2.1.3 tests/transfer.py target/release/ezt
+uv run --python 3.13 --with-requirements tests/requirements.txt tests/transfer.py target/release/ezt
 ```
 
 MIT licensed. Dependencies retain their own licenses.

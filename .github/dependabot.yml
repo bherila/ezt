@@ -1,0 +1,36 @@
+version: 2
+
+# One weekly PR across the build, the Rust project and the interoperability test.
+multi-ecosystem-groups:
+  dependencies:
+    schedule:
+      interval: weekly
+
+# Security updates are grouped separately within each ecosystem.
+updates:
+  - package-ecosystem: cargo
+    directory: "/"
+    patterns: ["*"]
+    multi-ecosystem-group: dependencies
+    groups:
+      cargo-security:
+        applies-to: security-updates
+        patterns: ["*"]
+
+  - package-ecosystem: github-actions
+    directory: "/"
+    patterns: ["*"]
+    multi-ecosystem-group: dependencies
+    groups:
+      actions-security:
+        applies-to: security-updates
+        patterns: ["*"]
+
+  - package-ecosystem: pip
+    directory: "/tests"
+    patterns: ["*"]
+    multi-ecosystem-group: dependencies
+    groups:
+      pip-security:
+        applies-to: security-updates
+        patterns: ["*"]
