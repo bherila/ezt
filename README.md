@@ -44,7 +44,39 @@ Both examples below download the same LAN link.
 The receiver creates `~/Downloads/Photos`, shows progress, prints the path
 and exits after verifying the pieces. Without `-o` it uses the current
 directory. It refuses to overwrite an existing folder. Ctrl-C leaves
-partial files in place. Choose a new destination to retry.
+partial files in place.
+
+### Resume an interrupted download
+
+Keep the partial directory and its hidden `.ezt-resume` file intact.
+The file may have a numeric suffix if the name was already in use.
+It records file identities and block hashes. Moving or copying partial
+files to another drive can prevent resumption. Downloads started with
+older releases that didn't create this file need a new destination.
+Get a fresh command if the sender restarted, then append `--resume` and
+choose the **same parent directory** as before.
+
+```sh
+./ezt --download --lan 'magnet:?xt=...' -o ~/Downloads --resume
+```
+
+The sender's address and port can change. The torrent must be the same.
+ezt checks the partial files, reports how many verified bytes it can reuse
+and how much remains, and verifies the completed download before success.
+Unrelated files are left alone. If the files conflict or the resume data
+is missing, keep the old folder and pick a different parent with `-o`.
+
+ezt buffers up to 8 MiB of file data between checkpoints. Piece checks
+read pending blocks from memory. After interruption, the receiver can
+download a recent batch again. It verifies the finished files on disk.
+The temporary journal allows about 32 KiB per MiB of data plus 512 bytes
+per file. It tracks partial writes in 512-byte sectors. If a sector itself
+is damaged or the journal is unreadable, use a new destination.
+
+On filesystems that support sparse files, unwritten regions can take
+little or no disk space. The receiver skips unchanged blocks, including
+zeros in those regions. The free-space check still budgets for a full
+copy because a magnet doesn't describe the source file's holes.
 
 ### Live transfer display
 
@@ -96,29 +128,59 @@ link and use disk space for the entire directory.
 
 You can combine `--lan`, `--bind` and `--port` on either machine.
 Use the local address of **that machine** for `--bind`, which requires
-`--lan`. Each side chooses its own listening port. The magnet carries the
-sender's port.
+`--lan` or `--direct`. Each side chooses its own listening port. The magnet
+carries the sender's port. Your OS selects the outgoing source address.
 
 ```sh
 ./ezt --lan --bind 192.168.1.20 --port 51413 ~/Photos
 ./ezt -d --lan --bind 192.168.1.21 --port 51414 -o ~/Downloads 'magnet:?xt=...'
 ```
 
-LAN mode puts the sender's IPv4 address and TCP port in the magnet as
-`x.pe`. It ignores `EZT_TRACKER`, disables DHT and multicast discovery,
+LAN mode puts the sender's IPv4 or IPv6 address and TCP port in the magnet
+as `x.pe`. Use a private IPv4, unique local IPv6 or link-local address.
+Use `--bind` on the receiver to select a link when necessary. Each machine
+derives its own IPv6 link-local scope. LAN mode ignores `EZT_TRACKER`,
+disables DHT and multicast discovery,
 binds to the chosen local address, and filters incoming and outgoing peers
 to that interface's subnet. If you have multiple private addresses, pick
 one with `--lan --bind 192.168.1.20`. Allow incoming TCP in your firewall.
 If your client ignores `x.pe`, add the printed address and port as a peer.
 
-**ezt automatically uses LAN mode on receipt of a direct peer link.**
+**Without `--direct`, a magnet containing `x.pe` always uses LAN rules.**
 Explicit `--lan` also rejects magnets missing that peer. If using another
 client, disable DHT, peer exchange and public trackers before opening a
 LAN link. A receiver can otherwise announce the hash or share its copy outside your LAN.
 This is ordinary BitTorrent, with no authentication or confidentiality.
 Only share data you're comfortable making available to peers.
 
-## Across networks
+## Direct transfers across routed networks
+
+If the sender is reachable over a private network, VPN or IPv6, use
+`--direct` on **both** machines. Copy the command printed by the sender.
+
+```sh
+# Sender. Substitute a reachable address on this machine.
+./ezt --direct --bind fd12:3456::20 --port 51413 ~/Photos
+
+# Receiver. Substitute the complete magnet from the sender.
+./ezt --download --direct 'magnet:?xt=...&x.pe=[fd12:3456::20]:51413' -o ~/Downloads
+```
+
+Without `--bind`, the sender advertises its active addresses, including
+VPN and virtual network addresses. Loopback and link-local IPv6 addresses
+are omitted. Use `--bind` to share just one address.
+Each [BEP 9](https://www.bittorrent.org/beps/bep_0009.html)
+`x.pe` names an IPv4 address, a bracketed IPv6 address or a host name,
+followed by a port. Host names require DNS resolution and are accepted
+only with `--direct`.
+
+Direct mode skips trackers, DHT and multicast discovery, even when the
+connection fails. The receiver limits peers to the supplied IP addresses.
+The sender accepts reachable BitTorrent clients and can learn additional
+peers from connected clients through peer exchange. Keep using `--lan` if
+you need to restrict both machines to the local subnet.
+
+## Tracker or public DHT
 
 ```sh
 # Sender using the public DHT
@@ -132,7 +194,7 @@ By default, ezt announces on the **public DHT**. Discovery can take a few
 minutes. To use a tracker instead, set `EZT_TRACKER` to an HTTP, HTTPS or
 UDP announce URL. The full URL is part of the magnet, so avoid private
 passkeys. The ezt receiver uses the tracker in the magnet when present
-and otherwise uses DHT for non-LAN magnets. It ignores its own
+and otherwise uses DHT for magnets without direct peer hints. It ignores its own
 `EZT_TRACKER` setting.
 
 ```sh
@@ -145,7 +207,16 @@ EZT_TRACKER=https://tracker.example.test/announce ./ezt --port 51413 ~/Photos
 
 A tracker helps peers find each other. It doesn't relay files. If the sender
 is behind NAT, forward the chosen TCP port or use a reachable network.
-ezt uses IPv4 and doesn't configure your router.
+ezt doesn't configure your router or relay your files.
+
+### If setup stalls
+
+The receiver reports whether it is looking for peers, connecting, waiting
+for metadata or waiting for the first file data. Each stage has a five-minute
+limit by default. Append `--timeout 60` on the receiver for a one-minute
+limit per stage. This doesn't limit the duration of the transfer or local
+verification. See [troubleshooting connections](docs/connectivity.md) for
+firewalls, home routers, carrier-grade NAT and relay tradeoffs.
 
 ## What gets shared
 
@@ -167,6 +238,9 @@ a separate client and a local HTTP tracker on loopback.
 
 ```sh
 python3 tests/roundtrip.py target/release/ezt
+python3 tests/network.py target/release/ezt
+python3 tests/connectivity.py target/release/ezt
+python3 tests/resume.py target/release/ezt
 uv run --python 3.13 --with libtorrent==2.1.3 tests/transfer.py target/release/ezt
 ```
 

@@ -32,7 +32,7 @@ class Tracker(http.server.BaseHTTPRequestHandler):
         pass
 
 
-def check(binary, root, tracker, lan):
+def check(binary, root, tracker, peer):
     src = root / "Test & sample"
     (src / "nested").mkdir(parents=True)
     for name, size in [("first", 111), ("nested/café", 600000), ("zero", 0)]:
@@ -40,7 +40,10 @@ def check(binary, root, tracker, lan):
     if os.name != "nt":
         (src / "link").symlink_to(root / "outside")
         (root / "outside").write_text("excluded")
-    args = ["--magnet", "--lan", "--bind", "127.0.0.1"] if lan else []
+    args = []
+    if peer:
+        mode = "--lan" if peer == "127.0.0.1" else "--direct"
+        args = ["--magnet", mode, "--bind", peer]
     url = f"http://127.0.0.1:{tracker.server_port}/announce?test=a%26b&key2=ok"
     with subprocess.Popen(
         [binary, *args, src], stdout=subprocess.PIPE, text=True,
@@ -48,10 +51,10 @@ def check(binary, root, tracker, lan):
     ) as proc:
         try:
             command = proc.stdout.readline().strip()
-            magnet = command if lan else shlex.split(command)[-1]
+            magnet = command if peer else shlex.split(command)[-1]
             assert magnet.startswith("magnet:?xt=urn:btih:"), magnet
             params = lt.parse_magnet_uri(magnet)
-            if not lan:
+            if not peer:
                 assert shlex.split(command) == ["ezt", "--download", magnet]
                 assert params.trackers == [url], params.trackers
                 announce = tracker.announces.get(timeout=20)
@@ -64,10 +67,12 @@ def check(binary, root, tracker, lan):
                     assert (dest / src.name / name).read_bytes() == (src / name).read_bytes()
                 return
             assert not params.trackers and len(params.peers) == 1
-            assert params.peers[0][0] == "127.0.0.1"
+            assert params.peers[0][0] == peer, params.peers
+            endpoint = f"[{peer}]" if ":" in peer else peer
+            assert f"&x.pe={endpoint}:{params.peers[0][1]}" in magnet
             session = lt.session(dict(
                 enable_dht=False, enable_lsd=False, enable_upnp=False,
-                enable_natpmp=False, listen_interfaces="127.0.0.1:0",
+                enable_natpmp=False, listen_interfaces=f"{endpoint}:0",
             ))
             dest = root / "received"
             params.save_path = str(dest)
@@ -95,8 +100,8 @@ with http.server.HTTPServer(("127.0.0.1", 0), Tracker) as server:
     server.announces = queue.Queue()
     server.seed_port = None
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    for mode in (True, False):
+    for peer in ("127.0.0.1", "::1", None):
         with tempfile.TemporaryDirectory() as tmp:
-            check(sys.argv[1], Path(tmp), server, mode)
+            check(sys.argv[1], Path(tmp), server, peer)
     server.shutdown()
-print("LAN transfer and HTTP tracker passed")
+print("IPv4 LAN, direct IPv6 and HTTP tracker passed")

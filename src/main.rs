@@ -1,22 +1,21 @@
 mod download;
+mod network;
+mod resume;
+mod setup;
 mod source;
 mod transfer;
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::Parser;
-use if_addrs::{IfAddr, Ifv4Addr};
-use librqbit::{
-    AddTorrent, AddTorrentOptions, DhtSessionConfig, ListenerOptions, Session, SessionOptions,
-    storage::StorageFactoryExt,
-};
+use librqbit::{AddTorrent, AddTorrentOptions, storage::StorageFactoryExt};
+use network::{Mode, Network};
 use source::Source;
-use std::{env, io::Write, net::Ipv4Addr, path::PathBuf, time::Duration};
-use tempfile::NamedTempFile;
+use std::{env, io::Write, net::IpAddr, path::PathBuf, time::Duration};
 use transfer::Transfer;
 use url::Url;
 
 /// Seed a directory until Ctrl-C, or download a quoted magnet and exit.
-/// Includes hidden files. Public DHT unless a tracker or LAN mode is used.
+/// Includes hidden files. Public DHT unless using a tracker, --lan or --direct.
 #[derive(Parser)]
 #[command(version)]
 struct Args {
@@ -26,18 +25,27 @@ struct Args {
     /// Require a magnet (also detected automatically).
     #[arg(short, long)]
     download: bool,
+    /// Continue a matching interrupted download in its original directory.
+    #[arg(long)]
+    resume: bool,
     /// Parent directory for downloads (default: current directory).
     #[arg(short, long, value_name = "DIR")]
     output: Option<PathBuf>,
+    /// Time limit per download setup stage, through first file data (default: 300).
+    #[arg(long, value_name = "SECONDS", value_parser = clap::value_parser!(u64).range(1..))]
+    timeout: Option<u64>,
     /// Print just the raw magnet instead of a download command when sending.
     #[arg(long, conflicts_with = "download")]
     magnet: bool,
     /// Only accept this LAN's peers. Ignore EZT_TRACKER and disable DHT.
-    #[arg(long)]
+    #[arg(long, group = "peer_mode")]
     lan: bool,
-    /// Select a local IPv4 address (useful with multiple LANs or a VPN).
-    #[arg(long, requires = "lan")]
-    bind: Option<Ipv4Addr>,
+    /// Allow routed peers without trackers or DHT. Advertise usable addresses when sending.
+    #[arg(long, group = "peer_mode")]
+    direct: bool,
+    /// Select a local IPv4 or IPv6 listening address for --lan or --direct.
+    #[arg(long, requires = "peer_mode", value_name = "IP")]
+    bind: Option<IpAddr>,
     /// TCP port for peers (default: choose a free port).
     #[arg(long, default_value_t = 0)]
     port: u16,
@@ -61,45 +69,6 @@ fn tracker() -> Result<Option<String>> {
     Ok(Some(url.into()))
 }
 
-fn lan_interface(bind: Option<Ipv4Addr>, peer: Option<Ipv4Addr>) -> Result<Ifv4Addr> {
-    let interfaces = if_addrs::get_if_addrs()?;
-    let mut candidates = interfaces.into_iter().filter_map(|i| match i.addr {
-        IfAddr::V4(v)
-            if bind.is_none_or(|ip| ip == v.ip)
-                && peer.is_none_or(|p| (p & v.netmask) == (v.ip & v.netmask))
-                && (v.ip.is_private()
-                    || v.ip.is_link_local()
-                    || ((bind.is_some() || peer.is_some()) && v.ip.is_loopback())) =>
-        {
-            Some(v)
-        }
-        _ => None,
-    });
-    let first = candidates
-        .next()
-        .context("no matching private IPv4 address; check --bind")?;
-    if candidates.next().is_some() {
-        bail!(
-            "multiple LAN addresses; select one with --lan --bind {}",
-            first.ip
-        );
-    }
-    Ok(first)
-}
-
-fn subnet(ip: Ipv4Addr, mask: Ipv4Addr) -> Result<(Ipv4Addr, Ipv4Addr)> {
-    let start = ip & mask;
-    let end = ip | !mask;
-    ensure!(
-        mask.to_bits().leading_ones() == mask.to_bits().count_ones()
-            && ((start.is_private() && end.is_private())
-                || (start.is_link_local() && end.is_link_local())
-                || (start.is_loopback() && end.is_loopback())),
-        "refusing non-local subnet"
-    );
-    Ok((start, end))
-}
-
 fn main() -> Result<()> {
     let args = Args::parse();
     if args.download
@@ -109,12 +78,15 @@ fn main() -> Result<()> {
         ensure!(!args.magnet, "--magnet is only for sending");
         return tokio::runtime::Runtime::new()?.block_on(download::run(args));
     }
+    ensure!(args.timeout.is_none(), "--timeout is only for downloads");
+    ensure!(!args.resume, "--resume is only for downloads");
     ensure!(args.output.is_none(), "--output is only for downloads");
-    let lan = args
-        .lan
-        .then(|| lan_interface(args.bind, None))
-        .transpose()?;
-    let tracker = if args.lan { None } else { tracker()? };
+    let network = Network::sender(&args)?;
+    let tracker = if network.mode == Mode::Public {
+        tracker()?
+    } else {
+        None
+    };
     let root = args.input.canonicalize().context("cannot open directory")?;
     let name = root
         .file_name()
@@ -128,61 +100,10 @@ fn main() -> Result<()> {
         name,
         torrent,
         tracker,
-        lan,
+        network,
         args.port,
         args.magnet,
     ))
-}
-
-async fn start_session(
-    lan: Option<&Ifv4Addr>,
-    port: u16,
-    has_tracker: bool,
-    output: PathBuf,
-) -> Result<std::sync::Arc<Session>> {
-    let mut opts = SessionOptions {
-        dht: (lan.is_none() && !has_tracker).then(|| DhtSessionConfig {
-            persistence: None,
-            ..Default::default()
-        }),
-        disable_trackers: !has_tracker,
-        disable_local_service_discovery: true,
-        ipv4_only: true,
-        ..Default::default()
-    };
-    // rqbit reads its peer allowlist from a URL during session startup.
-    let mut list = None;
-    let ip = if let Some(v) = lan {
-        let (start, end) = subnet(v.ip, v.netmask)?;
-        let mut f = NamedTempFile::new()?;
-        writeln!(f, "lan:{start}-{end}")?;
-        opts.allowlist_url = Some(
-            Url::from_file_path(f.path())
-                .map_err(|_| anyhow::anyhow!("invalid temp path"))?
-                .into(),
-        );
-        list = Some(f);
-        eprintln!("LAN only • {start} – {end}");
-        v.ip
-    } else {
-        eprintln!(
-            "{}",
-            if has_tracker {
-                "Tracker • the magnet includes your tracker URL"
-            } else {
-                "Public DHT • share only public data"
-            }
-        );
-        Ipv4Addr::UNSPECIFIED
-    };
-    opts.listen = Some(ListenerOptions {
-        listen_addr: (ip, port).into(),
-        ipv4_only: true,
-        ..Default::default()
-    });
-    let session = Session::new_with_opts(output, opts).await?;
-    drop(list);
-    Ok(session)
 }
 
 async fn serve(
@@ -190,11 +111,13 @@ async fn serve(
     name: &str,
     torrent: Vec<u8>,
     tracker: Option<String>,
-    lan: Option<Ifv4Addr>,
+    network: Network,
     port: u16,
     raw_magnet: bool,
 ) -> Result<()> {
-    let session = start_session(lan.as_ref(), port, tracker.is_some(), PathBuf::new()).await?;
+    let session = network
+        .start_session(port, tracker.is_some(), PathBuf::new())
+        .await?;
     let addr = session.listen_addr().context("missing peer listener")?;
     let bar = source::progress("Verifying", source.total);
     let handle = session
@@ -233,17 +156,14 @@ async fn serve(
     if let Some(t) = tracker {
         magnet.query_pairs_mut().append_pair("tr", &t);
     }
-    // libtorrent expects a literal address separator in x.pe.
     let mut magnet = magnet.as_str().replace('+', "%20");
-    if lan.is_some() {
-        magnet.push_str(&format!("&x.pe={addr}"));
-    }
+    network.append_peers(&mut magnet, addr.port());
     eprintln!("Seeding on {addr} • Ctrl-C to stop");
     if raw_magnet {
         println!("{magnet}");
     } else {
         // Names and tracker URLs above are percent-encoded before quoting.
-        let flags = if lan.is_some() { " --lan" } else { "" };
+        let flags = network.mode.flag();
         eprintln!("Run on the receiving machine:");
         println!("ezt --download{flags} '{magnet}'");
     }
@@ -273,22 +193,6 @@ mod tests {
     use super::*;
     use librqbit::storage::TorrentStorage;
     use std::fs;
-
-    #[test]
-    fn subnet_rejects_public_and_malformed_ranges() {
-        let ip = Ipv4Addr::new(192, 168, 5, 13);
-        assert_eq!(
-            subnet(ip, Ipv4Addr::new(255, 255, 255, 0)).unwrap(),
-            (
-                Ipv4Addr::new(192, 168, 5, 0),
-                Ipv4Addr::new(192, 168, 5, 255)
-            )
-        );
-        for mask in [[255, 0, 0, 0], [0, 0, 0, 0], [255, 255, 0, 255]] {
-            assert!(subnet(ip, mask.into()).is_err());
-        }
-        assert!(subnet([203, 0, 113, 5].into(), [255, 255, 255, 0].into()).is_err());
-    }
 
     #[test]
     fn empty_directory_or_zero_bytes_rejected() {
