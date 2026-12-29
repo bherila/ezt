@@ -1,10 +1,10 @@
 mod download;
 mod source;
+mod transfer;
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::Parser;
 use if_addrs::{IfAddr, Ifv4Addr};
-use indicatif::{HumanBytes, ProgressBar};
 use librqbit::{
     AddTorrent, AddTorrentOptions, DhtSessionConfig, ListenerOptions, Session, SessionOptions,
     storage::StorageFactoryExt,
@@ -12,6 +12,7 @@ use librqbit::{
 use source::Source;
 use std::{env, io::Write, net::Ipv4Addr, path::PathBuf, time::Duration};
 use tempfile::NamedTempFile;
+use transfer::Transfer;
 use url::Url;
 
 /// Seed a directory until Ctrl-C, or download a quoted magnet and exit.
@@ -247,8 +248,8 @@ async fn serve(
         println!("ezt --download{flags} '{magnet}'");
     }
     std::io::stdout().flush()?;
-    let status = ProgressBar::new_spinner();
-    let mut refresh = tokio::time::interval(Duration::from_secs(1));
+    let status = Transfer::sending(handle.stats().total_bytes);
+    let mut refresh = tokio::time::interval(Duration::from_millis(400));
     let stop = tokio::signal::ctrl_c();
     tokio::pin!(stop);
     loop {
@@ -256,20 +257,14 @@ async fn serve(
             result = &mut stop => { result?; break; }
             _ = refresh.tick() => {
                 let stats = handle.stats();
-                if let Some(error) = stats.error { bail!("{error}") }
-                if let Some(live) = stats.live {
-                    status.set_message(format!(
-                        "{} peers • {} uploaded • {}",
-                        live.snapshot.peer_stats.live, HumanBytes(stats.uploaded_bytes), live.upload_speed
-                    ));
-                    status.tick();
-                }
+                if let Some(error) = &stats.error { bail!("{error}") }
+                status.update(&stats);
             }
         }
     }
-    status.finish_and_clear();
+    let stats = handle.stats();
     session.stop().await;
-    eprintln!("Stopped.");
+    status.finish(&stats);
     Ok(())
 }
 

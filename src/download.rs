@@ -1,4 +1,4 @@
-use crate::{Args, lan_interface, source, start_session};
+use crate::{Args, lan_interface, start_session, transfer::Transfer};
 use anyhow::{Context, Result, bail, ensure};
 use indicatif::ProgressBar;
 use librqbit::{AddTorrent, AddTorrentOptions, AddTorrentResponse, Magnet, Session};
@@ -126,20 +126,20 @@ async fn receive(
         .await?
         .into_handle()
         .context("could not start download")?;
-    let bar = source::progress("Receiving", total);
+    let status = Transfer::receiving(total);
     let mut timer = tokio::time::interval(Duration::from_millis(200));
     loop {
         timer.tick().await;
         let stats = handle.stats();
-        if let Some(err) = stats.error {
+        if let Some(err) = &stats.error {
             bail!("{err}")
         }
-        bar.set_position(stats.progress_bytes);
         if stats.finished {
+            status.finish(&stats);
             break;
         }
+        status.update(&stats);
     }
-    bar.finish_and_clear();
     Ok(dest)
 }
 

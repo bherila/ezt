@@ -46,6 +46,24 @@ and exits after verifying the pieces. Without `-o` it uses the current
 directory. It refuses to overwrite an existing folder. Ctrl-C leaves
 partial files in place. Choose a new destination to retry.
 
+### Live transfer display
+
+Both terminals show elapsed time, connected peers, current speeds and
+cumulative payload bytes. The receiver also shows verified progress and
+an ETA when available. For example, partway through a download you might see
+
+```text
+⠋ Receiving  00:00:32  •  768.00 MiB / 1.00 GiB verified
+  [==============================>         ]  75%
+  Peers  1 connected  •  0 connecting  •  1 seen  •  ETA 00:00:10
+  ↓ Down    25.60 MiB/s  •  768.00 MiB received
+  ↑ Up            0 B/s  •  0 B sent
+```
+
+A sender can upload the same pieces to several clients. Its total sent
+can exceed the folder size. Wait for **Download verified** on the receiver
+before stopping the sender.
+
 ### Windows PowerShell
 
 ```powershell
