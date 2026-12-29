@@ -805,6 +805,7 @@ dependencies = [
  "sha1",
  "tempfile",
  "tokio",
+ "tokio-util",
  "url",
  "walkdir",
  "winapi-util",

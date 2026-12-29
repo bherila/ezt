@@ -24,7 +24,15 @@ fn insufficient_space_before_writing() {
 fn interrupted_piece_crosses_file_boundary_and_marker_name_is_payload() -> Result<()> {
     let (root, info) = fixture()?;
     let dest = root.path().join("test");
-    let open = |resume| Destination::open(dest.clone(), info.clone(), &[4; 20], resume);
+    let open = |resume| {
+        Destination::open(
+            dest.clone(),
+            info.clone(),
+            &[4; 20],
+            resume,
+            CancellationToken::new(),
+        )
+    };
     assert!(open(true).is_err());
     assert!(!dest.exists());
     let initial = open(false)?;
@@ -51,7 +59,15 @@ fn interrupted_piece_crosses_file_boundary_and_marker_name_is_payload() -> Resul
 fn rejects_changed_missing_and_linked_content_without_touching_it() -> Result<()> {
     let (root, info) = fixture()?;
     let dest = root.path().join("test");
-    let open = |resume| Destination::open(dest.clone(), info.clone(), &[4; 20], resume);
+    let open = |resume| {
+        Destination::open(
+            dest.clone(),
+            info.clone(),
+            &[4; 20],
+            resume,
+            CancellationToken::new(),
+        )
+    };
     let first = open(false)?;
     first.pwrite_all(1, 0, b"tail")?;
     drop(first);
@@ -78,4 +94,21 @@ fn rejects_changed_missing_and_linked_content_without_touching_it() -> Result<()
     assert!(open(true).is_err());
     assert_eq!(fs::read(copy)?, b"tail");
     Ok(())
+}
+
+#[test]
+fn cancelling_a_disk_scan_keeps_the_resume_record() -> Result<()> {
+    let (root, info) = fixture()?;
+    let dest = root.path().join("test");
+    let cancel = CancellationToken::new();
+    let files = Destination::open(dest.clone(), info.clone(), &[4; 20], false, cancel.clone())?;
+    files.pwrite_all(0, 0, b"data")?;
+    files.pwrite_all(1, 0, b"tail")?;
+    cancel.cancel();
+    assert!(files.check(false).is_err());
+    assert!(files.check(true).is_err());
+    drop(files);
+    let retry = Destination::open(dest, info, &[4; 20], true, CancellationToken::new())?;
+    retry.verify()?;
+    retry.finish()
 }

@@ -91,8 +91,9 @@ async fn receive(
     let name = name.into_owned();
     let total = meta.info.lengths().total_length();
     let path = dest.clone();
+    let cancel = session.cancellation_token().clone();
     let storage = tokio::task::spawn_blocking(move || {
-        Destination::open(path, meta.info, &meta.info_hash.0, resume)
+        Destination::open(path, meta.info, &meta.info_hash.0, resume, cancel)
     })
     .await??;
     eprintln!("Downloading into {dest:?}");

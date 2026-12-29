@@ -26,6 +26,8 @@ use std::{
     sync::Arc,
 };
 
+use tokio_util::sync::CancellationToken;
+
 type Info = ValidatedTorrentMetaV1Info<ByteBufOwned>;
 
 // Keep all names in the payload available, even on case-insensitive volumes.
@@ -122,10 +124,17 @@ struct Partial {
     journal: Journal,
     marker_path: PathBuf,
     resume: bool,
+    cancel: CancellationToken,
 }
 
 impl Destination {
-    pub fn open(dest: PathBuf, info: Info, hash: &[u8; 20], resume: bool) -> Result<Self> {
+    pub fn open(
+        dest: PathBuf,
+        info: Info,
+        hash: &[u8; 20],
+        resume: bool,
+        cancel: CancellationToken,
+    ) -> Result<Self> {
         let parent = dest.parent().context("missing parent")?;
         let size = Journal::size(&info);
         if !resume {
@@ -155,6 +164,10 @@ impl Destination {
             0
         };
         for entry in info.iter_file_details_ext() {
+            // Complete a fresh journal before stopping so the folder can be resumed.
+            if resume {
+                ensure!(!cancel.is_cancelled(), "download cancelled");
+            }
             offsets.push(entry.offset);
             if entry.details.attrs().padding {
                 files.push(None);
@@ -183,12 +196,20 @@ impl Destination {
             journal,
             marker_path,
             resume,
+            cancel,
         }));
         if resume {
             check_space(needed, fs2::available_space(&result.0.dest)?)?;
             result.check(false)?;
         }
         Ok(result)
+    }
+
+    // Dropping a spawn_blocking future leaves it running. session.stop()
+    // cancels this token so a long disk scan can release the journal promptly.
+    fn check_running(&self) -> Result<()> {
+        ensure!(!self.0.cancel.is_cancelled(), "download cancelled");
+        Ok(())
     }
 
     fn file(&self, id: usize) -> Result<&File> {
@@ -214,6 +235,7 @@ impl Destination {
             let mut pos = entry.offset;
             let limit = pos + entry.details.len;
             while pos < limit {
+                self.check_running()?;
                 let len = p.journal.block_remaining(pos).min(limit - pos) as usize;
                 let data = &mut buf[..len];
                 if let Some(file) = &p.files[id] {
@@ -257,6 +279,7 @@ impl Destination {
     pub fn verify(&self) -> Result<()> {
         let p = &self.0;
         for file in p.files.iter().flatten() {
+            self.check_running()?;
             file.sync_data()?;
         }
         self.check(true)?;
@@ -266,6 +289,7 @@ impl Destination {
         );
         let root = Dir::open_ambient_dir(&p.dest, ambient_authority())?;
         for (entry, file) in p.info.iter_file_details().zip(&p.files) {
+            self.check_running()?;
             if let Some(file) = file {
                 let path = entry.filename.to_pathbuf();
                 let current = open_file(&root, &path, true)?;
